@@ -1,0 +1,9 @@
+node_modules/
+webui/node_modules/
+webui/dist/
+webui/.cache/
+webui/.product-public/
+.local/
+logs/
+product-manifest.json
+.DS_Store

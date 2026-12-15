@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: neigong
+      POSTGRES_PASSWORD: neigong_change_me
+      POSTGRES_DB: neigong_data
+    volumes:
+      - neigong_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neigong -d neigong_data"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  neigong-data:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8094:8094"
+    environment:
+      NEIGONG_HOST: 0.0.0.0
+      NEIGONG_PORT: 8094
+      NEIGONG_DATABASE_URL: postgresql://neigong:neigong_change_me@postgres:5432/neigong_data
+      NEIGONG_JWT_SECRET: change-me-in-production-32bytes-min
+      NEIGONG_SECRET_KEY: change-me-aes-256-gcm-master-key
+      NEIGONG_STORAGE_DIR: /data/uploads
+    volumes:
+      - neigong_uploads:/data/uploads
+
+volumes:
+  neigong_pgdata:
+  neigong_uploads:

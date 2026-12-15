@@ -1,0 +1,6 @@
+node_modules
+webui/node_modules
+.local
+.git
+test
+*.log
