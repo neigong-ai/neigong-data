@@ -10,6 +10,7 @@ import {
   runReadOnlyQuery,
   testConnection,
 } from '../engines/datasource.js';
+import { normalizeRlsConfig } from '../engines/rls.js';
 
 function parseUpload(req) {
   return new Promise((resolve, reject) => {
@@ -184,17 +185,37 @@ export function createDatasourcesSemanticsApiPlugin({ pool, storageDir }) {
         await ctx.identity.authorizeRequest(req.headers, p.projectId, { permissions: ['data_manage'] });
         const body = await readJsonBody(req);
         const cols = body.columns_json ?? body.columns;
+        const rls = normalizeRlsConfig({
+          rls_column: body.rls_column,
+          rls_claim: body.rls_claim,
+          rls_bypass_admin: body.rls_bypass_admin,
+        });
         const { rows } = await pool.query(
           `UPDATE public.ng_table_schemas
            SET display_name=COALESCE($3, display_name), description=COALESCE($4, description),
                primary_time_column=COALESCE($5, primary_time_column),
                columns_json=COALESCE($6::jsonb, columns_json),
-               is_enabled=COALESCE($7, is_enabled), updated_at=NOW()
+               is_enabled=COALESCE($7, is_enabled),
+               rls_column=COALESCE($8, rls_column),
+               rls_claim=COALESCE($9, rls_claim),
+               rls_bypass_admin=COALESCE($10, rls_bypass_admin),
+               updated_at=NOW()
            WHERE id=$1 AND project_id=$2 RETURNING *`,
-          [p.tableId, p.projectId, body.display_name ?? null, body.description ?? null, body.primary_time_column ?? null, Array.isArray(cols) ? JSON.stringify(cols) : null, typeof body.is_enabled === 'boolean' ? body.is_enabled : null],
+          [
+            p.tableId,
+            p.projectId,
+            body.display_name ?? null,
+            body.description ?? null,
+            body.primary_time_column ?? null,
+            Array.isArray(cols) ? JSON.stringify(cols) : null,
+            typeof body.is_enabled === 'boolean' ? body.is_enabled : null,
+            rls.rls_column,
+            rls.rls_claim,
+            rls.rls_bypass_admin,
+          ],
         );
         if (!rows.length) return fail(res, 404, '表元数据不存在');
-        ok(res, rows[0], '表与字段语义已保存');
+        ok(res, rows[0], '表与字段语义及行级安全已保存');
       });
 
       reg('GET', '/api/projects/:projectId/tables/:tableId/preview', async (req, res, p) => {

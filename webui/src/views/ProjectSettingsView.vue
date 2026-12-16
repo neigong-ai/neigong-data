@@ -192,8 +192,8 @@
 
           <div v-if="canManageData" class="ng-card-foot">
             <div class="ng-actions">
-              <button v-if="fb.sql_query" class="ng-ghost-btn ng-ghost-btn--bordered" @click="promoteFeedbackToExample(fb)">
-                + 沉淀为 SQL 样例
+              <button class="ng-ghost-btn ng-ghost-btn--bordered" @click="openSqlExampleFromFeedback(fb)">
+                {{ fb.sql_query ? '纠偏并沉淀为 SQL 样例' : '+ 补充标准 SQL 样例' }}
               </button>
               <button class="ng-ghost-btn ng-ghost-btn--bordered" @click="openMemoryFromFeedback(fb)">
                 + 转为消歧记忆
@@ -303,6 +303,31 @@
         <el-button type="primary" style="width: 100%" :loading="submittingAdd" @click="submitCreateAndJoin">一步创建账号并加入项目</el-button>
       </el-form>
     </el-drawer>
+
+    <!-- Correct & Promote Feedback into Vanna SQL Example Dialog -->
+    <el-dialog v-model="fbSqlModal.visible" title="纠偏并沉淀为标准 SQL 样例" width="600px" append-to-body>
+      <el-form :model="fbSqlModal.form" label-position="top">
+        <el-form-item label="标准业务问题" required>
+          <el-input v-model="fbSqlModal.form.question" placeholder="例如：各区域 Q1 已确认订单营收排名" />
+        </el-form-item>
+        <el-form-item label="纠偏后的只读 SELECT SQL" required>
+          <el-input
+            v-model="fbSqlModal.form.sql_query"
+            type="textarea"
+            :rows="6"
+            class="ng-mono"
+            placeholder="SELECT ... FROM ... WHERE ..."
+          />
+        </el-form-item>
+        <el-form-item label="口径与纠偏说明" style="margin-bottom: 0">
+          <el-input v-model="fbSqlModal.form.explanation" type="textarea" :rows="2" placeholder="说明修正了哪些筛选条件或口径定义" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="fbSqlModal.visible = false">取消</el-button>
+        <el-button type="primary" :loading="fbSqlModal.submitting" @click="submitSqlExampleFromFeedback">沉淀至样例库并闭环</el-button>
+      </template>
+    </el-dialog>
 
     <!-- Turn Feedback into Disambiguation Memory Dialog -->
     <el-dialog v-model="fbMemModal.visible" title="由反馈沉淀为消歧记忆" width="480px" append-to-body>
@@ -438,15 +463,43 @@ async function saveProjInfo() {
   }
 }
 
-async function promoteFeedbackToExample(fb) {
+const fbSqlModal = reactive({
+  visible: false,
+  submitting: false,
+  fb: null,
+  form: { question: '', sql_query: '', explanation: '', datasource_id: null },
+});
+
+function openSqlExampleFromFeedback(fb) {
+  fbSqlModal.fb = fb;
+  fbSqlModal.form = {
+    question: fb.question || fb.session_title || '',
+    sql_query: fb.sql_query || '',
+    explanation: fb.clean_note ? `根据用户反馈纠偏：${fb.clean_note}` : '由反馈调优飞轮核对并沉淀至 Vanna SQL 样例库',
+    datasource_id: fb.target_id || null,
+  };
+  fbSqlModal.visible = true;
+}
+
+async function submitSqlExampleFromFeedback() {
+  if (!fbSqlModal.form.question.trim() || !fbSqlModal.form.sql_query.trim()) {
+    return ElMessage.warning('请填写标准业务问题和只读 SQL 语句');
+  }
+  fbSqlModal.submitting = true;
   try {
-    await api.post(`/api/projects/${store.activeProjectId}/messages/${fb.id}/promote-example`, {
-      question: fb.question || fb.session_title,
-      datasource_id: fb.target_id || null,
+    await api.post(`/api/projects/${store.activeProjectId}/messages/${fbSqlModal.fb.id}/promote-example`, {
+      question: fbSqlModal.form.question.trim(),
+      sql_query: fbSqlModal.form.sql_query.trim(),
+      explanation: fbSqlModal.form.explanation.trim(),
+      datasource_id: fbSqlModal.form.datasource_id,
     });
-    ElMessage.success('已沉淀至项目 Vanna SQL 样例库');
+    fbSqlModal.visible = false;
+    ElMessage.success('已沉淀至项目 Vanna SQL 样例库并自动标记闭环');
+    await loadData();
   } catch (err) {
     ElMessage.error(err.message);
+  } finally {
+    fbSqlModal.submitting = false;
   }
 }
 
@@ -473,16 +526,17 @@ function openMemoryFromFeedback(fb) {
   fbMemModal.visible = true;
 }
 async function submitMemoryFromFeedback() {
-  if (!fbMemModal.form.phrase || !fbMemModal.form.canonical_value) {
+  if (!fbMemModal.form.phrase.trim() || !fbMemModal.form.canonical_value.trim()) {
     return ElMessage.warning('请填写用户说法和标准映射值');
   }
-  await api.post(`/api/projects/${store.activeProjectId}/memories`, fbMemModal.form);
-  if (fbMemModal.fb && !fbMemModal.fb.resolved) {
-    await api.post(`/api/projects/${store.activeProjectId}/messages/${fbMemModal.fb.id}/resolve-feedback`, {});
+  try {
+    await api.post(`/api/projects/${store.activeProjectId}/messages/${fbMemModal.fb.id}/promote-memory`, fbMemModal.form);
+    fbMemModal.visible = false;
+    ElMessage.success('已沉淀为消歧记忆并自动标记反馈闭环');
+    await loadData();
+  } catch (err) {
+    ElMessage.error(err.message);
   }
-  fbMemModal.visible = false;
-  ElMessage.success('已沉淀为消歧记忆并标记反馈闭环');
-  await loadData();
 }
 
 const deleteProjDialog = ref(false);

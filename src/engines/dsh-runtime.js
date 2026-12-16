@@ -4,6 +4,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { runReadOnlyQuery } from './datasource.js';
 import { scoreTextRelevance, embedTexts, hybridRankChunks } from './pageindex.js';
 import { decryptSecret, loadDatasourceMaskRules, applyColumnMasking } from '../core/crypto.js';
+import { applyRowLevelSecurity } from './rls.js';
 
 export function inferChartSpec(columns, rows) {
   if (!columns.length || !rows.length || rows.length > 50) return null;
@@ -281,16 +282,32 @@ export class NeiGongAgentRuntime extends Service {
     };
   }
 
-  async toolRunReadOnlySql({ project_id, datasource_id, sql }) {
+  async toolRunReadOnlySql({ project_id, datasource_id, sql, rlsContext = null }) {
     const { rows } = await this.pool.query(
       `SELECT * FROM public.ng_datasources WHERE id = $1 AND project_id = $2 LIMIT 1`,
       [datasource_id, project_id],
     );
     if (!rows.length) throw Object.assign(new Error('目标数据源不存在'), { status: 404 });
-    const rawResult = await runReadOnlyQuery(rows[0], sql, { maxRows: 200 });
+    const ds = rows[0];
+    let effectiveSql = sql;
+    let rlsApplied = [];
+    if (rlsContext) {
+      const { rows: tblRows } = await this.pool.query(
+        `SELECT schema_name, table_name, display_name, rls_column, rls_claim, rls_bypass_admin, is_enabled
+         FROM public.ng_table_schemas
+         WHERE project_id = $1 AND datasource_id = $2 AND is_enabled = TRUE AND COALESCE(rls_column, '') <> ''`,
+        [project_id, datasource_id],
+      );
+      if (tblRows.length) {
+        const rlsRes = applyRowLevelSecurity({ sql, dbType: ds.db_type, tables: tblRows, rlsContext });
+        effectiveSql = rlsRes.sql;
+        rlsApplied = rlsRes.rls_applied;
+      }
+    }
+    const rawResult = await runReadOnlyQuery(ds, effectiveSql, { maxRows: 200 });
     const maskMap = await loadDatasourceMaskRules(this.pool, project_id, datasource_id);
     const masked = applyColumnMasking(rawResult.rows, maskMap);
-    return { ...rawResult, rows: masked.rows, masked_columns: masked.masked_columns };
+    return { ...rawResult, rows: masked.rows, masked_columns: masked.masked_columns, rls_applied: rlsApplied };
   }
 
   async toolPageIndexTree({ project_id, kb_id, query }) {
@@ -439,7 +456,7 @@ export class NeiGongAgentRuntime extends Service {
   }
 
   /** Execute Ask-Data via DSH Agentic NL2SQL (MDL + Vanna + Multi-Turn + SQL Self-Repair) */
-  async askData({ projectId, userId, sessionId, question, datasourceId, onStep }) {
+  async askData({ projectId, userId, sessionId, question, datasourceId, rlsContext = null, onStep }) {
     const started = Date.now();
     const trace = [];
     const emitStep = (stepObj) => {
@@ -612,17 +629,24 @@ export class NeiGongAgentRuntime extends Service {
 
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        queryResult = await this.toolRunReadOnlySql({ project_id: projectId, datasource_id: ds.id, sql: chosenSql });
+        queryResult = await this.toolRunReadOnlySql({ project_id: projectId, datasource_id: ds.id, sql: chosenSql, rlsContext });
         chart = inferChartSpec(queryResult.columns, queryResult.rows);
+        const rlsNote = queryResult.rls_applied?.length
+          ? `，已启用行级安全（${queryResult.rls_applied.map((r) => (r.bypassed ? `${r.table}:管理员豁免` : `${r.table}.${r.column}=${r.value}`)).join(', ')}）`
+          : '';
         emitStep({
           step: trace.length + 1,
           tool: 'ng_run_readonly_sql',
           duration_ms: queryResult.elapsed_ms,
-          summary: `在「${ds.name}」执行只读 SQL 成功，返回 ${queryResult.total_rows} 行（耗时 ${queryResult.elapsed_ms}ms）`,
+          summary: `在「${ds.name}」执行只读 SQL 成功，返回 ${queryResult.total_rows} 行（耗时 ${queryResult.elapsed_ms}ms${rlsNote}）`,
         });
         lastError = null;
         break;
       } catch (err) {
+        if (err?.status === 403 || err?.rpcCode === -32003) {
+          // Never retry-bypass Fail-Closed RLS security denials
+          throw err;
+        }
         lastError = err;
         emitStep({
           step: trace.length + 1,
@@ -843,7 +867,7 @@ export class NeiGongAgentRuntime extends Service {
    * Unified Smart Auto-Router (Hybrid Ask):
    * Automatically routes between Data (SQL), Documents (RAG), or BOTH in a single unified answer!
    */
-  async askHybrid({ projectId, userId, sessionId, question, datasourceId, kbId, onStep, onDelta }) {
+  async askHybrid({ projectId, userId, sessionId, question, datasourceId, kbId, rlsContext = null, onStep, onDelta }) {
     const q = String(question || '').trim();
     const hasDataIntent = /营收|毛利|订单|预算|执行率|排名|趋势|按月|月份|大区|事业部|金额|成本|同比|环比|统计|汇总|总计|求和|明细|前\s*\d+|top\s*\d+|多少条|几条|平均|sql|表/i.test(q);
     const hasDocIntent = /规定|制度|标准|红线|预警|政策|流程|报销|差旅|住宿|交通|审批|手册|条款|白皮书|脱敏|分级|绝密|密钥|轮换|审计|怎么申请|要求|规范|权限|多少天|上限/i.test(q);
@@ -878,7 +902,7 @@ export class NeiGongAgentRuntime extends Service {
 
     if (route === 'ask_data') {
       emitRoute('智能路由：识别为结构化数据查询，调度只读 NL2SQL 引擎');
-      return this.askData({ projectId, userId, sessionId, question: q, datasourceId, onStep, onDelta });
+      return this.askData({ projectId, userId, sessionId, question: q, datasourceId, rlsContext, onStep, onDelta });
     }
     if (route === 'ask_doc') {
       emitRoute('智能路由：识别为制度与文档检索，调度混合知识库引擎');
@@ -888,7 +912,7 @@ export class NeiGongAgentRuntime extends Service {
     // True Hybrid Execution: run BOTH Data + Policy Document evidence in parallel!
     emitRoute('智能路由：识别为「数据 + 制度」复合问题，并行执行只读 SQL 与文档溯源');
     const [dataRes, docRes] = await Promise.all([
-      this.askData({ projectId, userId, sessionId, question: q, datasourceId, onStep }),
+      this.askData({ projectId, userId, sessionId, question: q, datasourceId, rlsContext, onStep }),
       this.askDoc({ projectId, userId, sessionId, question: q, kbId, onStep }),
     ]);
 

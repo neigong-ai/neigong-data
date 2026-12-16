@@ -105,10 +105,16 @@ CREATE TABLE IF NOT EXISTS public.ng_table_schemas (
   primary_time_column VARCHAR(128) DEFAULT '',
   row_count BIGINT DEFAULT 0,
   columns_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  rls_column VARCHAR(128) DEFAULT '',
+  rls_claim VARCHAR(64) DEFAULT 'dept',
+  rls_bypass_admin BOOLEAN NOT NULL DEFAULT TRUE,
   is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (datasource_id, schema_name, table_name)
 );
+ALTER TABLE public.ng_table_schemas ADD COLUMN IF NOT EXISTS rls_column VARCHAR(128) DEFAULT '';
+ALTER TABLE public.ng_table_schemas ADD COLUMN IF NOT EXISTS rls_claim VARCHAR(64) DEFAULT 'dept';
+ALTER TABLE public.ng_table_schemas ADD COLUMN IF NOT EXISTS rls_bypass_admin BOOLEAN NOT NULL DEFAULT TRUE;
 CREATE INDEX IF NOT EXISTS ix_ng_tables_ds ON public.ng_table_schemas(datasource_id);
 
 CREATE TABLE IF NOT EXISTS public.ng_table_relations (

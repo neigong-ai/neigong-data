@@ -594,6 +594,109 @@ test('NeiGong-Data Clean-Room Open-Source Platform: 20-Table Schema + DSH Tools 
       const badAudJwt = makeDataJwt({ sub: 'u_admin', preferred_username: 'admin', aud: 'other-service' });
       const badAudRes = await mcpJwt(badAudJwt, 'tools/list');
       assert.equal(badAudRes.status, 401);
+
+      // 11b. SQL-level Row-Level Security (RLS) driven by ee_jwt claims
+      const rlsSave = await (await fetch(`${origin}/api/projects/${pid}/tables/tbl_sales_orders`, {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({ rls_column: 'region', rls_claim: 'dept', rls_bypass_admin: true }),
+      })).json();
+      assert.equal(rlsSave.success, true);
+      assert.equal(rlsSave.data.rls_column, 'region');
+      assert.equal(rlsSave.data.rls_claim, 'dept');
+
+      // Non-admin viewer with dept='华东' sees ONLY 华东 even on GROUP BY aggregate query
+      const viewerEastJwt = makeDataJwt({ sub: 'u_viewer', preferred_username: 'viewer', dept: '华东' });
+      const viewerEastRes = await mcpJwt(viewerEastJwt, 'tools/call', {
+        name: 'run_readonly_sql',
+        arguments: { sql: 'SELECT region, COUNT(*)::int AS cnt FROM demo_biz.sales_orders GROUP BY region' },
+      });
+      assert.equal(viewerEastRes.status, 200);
+      assert.equal(viewerEastRes.json.result.isError, false);
+      assert.equal(viewerEastRes.json.result.structuredContent.rows.length, 1);
+      assert.equal(viewerEastRes.json.result.structuredContent.rows[0].region, '华东');
+      assert.equal(viewerEastRes.json.result.structuredContent.rls_applied[0].value, '华东');
+
+      // Non-admin viewer WITHOUT dept claim is blocked Fail-Closed (-32003)
+      const viewerNoDeptJwt = makeDataJwt({ sub: 'u_viewer', preferred_username: 'viewer' });
+      const viewerBlocked = await mcpJwt(viewerNoDeptJwt, 'tools/call', {
+        name: 'run_readonly_sql',
+        arguments: { sql: 'SELECT region, COUNT(*)::int AS cnt FROM demo_biz.sales_orders GROUP BY region' },
+      });
+      assert.equal(viewerBlocked.json.error.code, -32003);
+
+      // Comma-join bypass attempt is blocked Fail-Closed (-32003)
+      const commaBypass = await mcpJwt(viewerEastJwt, 'tools/call', {
+        name: 'run_readonly_sql',
+        arguments: { sql: 'SELECT s.region FROM demo_biz.dept_budgets b, demo_biz.sales_orders s LIMIT 2' },
+      });
+      assert.equal(commaBypass.json.error.code, -32003);
+
+      // Admin with rls_bypass_admin=true sees all 4 regions
+      const adminFullSql = await mcpJwt(adminJwt, 'tools/call', {
+        name: 'run_readonly_sql',
+        arguments: { sql: 'SELECT region, COUNT(*)::int AS cnt FROM demo_biz.sales_orders GROUP BY region' },
+      });
+      assert.equal(adminFullSql.json.result.isError, false);
+      assert.equal(adminFullSql.json.result.structuredContent.rows.length, 4);
+      assert.equal(adminFullSql.json.result.structuredContent.rls_applied[0].bypassed, 'admin');
+
+      // Natural language ask_data also enforces SQL-level RLS for viewer
+      const viewerAskData = await mcpJwt(viewerEastJwt, 'tools/call', {
+        name: 'ask_data',
+        arguments: { question: '各大区已确认营收和毛利排名是多少？' },
+      });
+      assert.equal(viewerAskData.json.result.isError, false);
+      assert.equal(viewerAskData.json.result.structuredContent.result.rows.length, 1);
+      assert.ok(
+        Object.values(viewerAskData.json.result.structuredContent.result.rows[0]).includes('华东'),
+        'Expected ask_data row to contain 华东 only',
+      );
+      assert.equal(viewerAskData.json.result.structuredContent.result.rls_applied[0].value, '华东');
+
+      // 12. Feedback-to-Semantics Flywheel (corrected SQL promote-example + promote-memory + auto-resolve)
+      const fbList = (await (await fetch(`${origin}/api/projects/${pid}/feedbacks`, { headers: adminHeaders })).json()).data;
+      assert.ok(fbList.length >= 1, 'Expected at least 1 feedback entry');
+      const targetFbId = fbList[0].id;
+
+      // Reject non-read-only SQL in promote-example
+      const badSqlPromote = await fetch(`${origin}/api/projects/${pid}/messages/${targetFbId}/promote-example`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ question: '危险SQL测试', sql_query: 'DROP TABLE demo_biz.sales_orders' }),
+      });
+      assert.equal(badSqlPromote.status, 422);
+
+      // Promote corrected read-only SQL and auto-resolve feedback
+      const correctedSql = "SELECT region, SUM(revenue) AS rev FROM demo_biz.sales_orders WHERE status = 'completed' GROUP BY region";
+      const promotedEx = await (await fetch(`${origin}/api/projects/${pid}/messages/${targetFbId}/promote-example`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          question: '华东与全国各区已确认营收统计',
+          sql_query: correctedSql,
+          explanation: '人工纠偏：补充 status = completed 条件',
+        }),
+      })).json();
+      assert.equal(promotedEx.success, true);
+      assert.equal(promotedEx.data.sql_query, correctedSql);
+      assert.equal(promotedEx.data.resolved, true);
+
+      // Promote disambiguation memory from feedback
+      const promotedMem = await (await fetch(`${origin}/api/projects/${pid}/messages/${targetFbId}/promote-memory`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          phrase: '长三角区域',
+          canonical_value: '华东',
+          target_table: 'demo_biz.sales_orders',
+          target_column: 'region',
+          notes: '反馈飞轮沉淀的区域口径映射',
+        }),
+      })).json();
+      assert.equal(promotedMem.success, true);
+      assert.equal(promotedMem.data.phrase, '长三角区域');
+      assert.equal(promotedMem.data.canonical_value, '华东');
     } finally {
       if (prevIssuer === undefined) delete process.env.NEIGONG_EE_ISSUER;
       else process.env.NEIGONG_EE_ISSUER = prevIssuer;

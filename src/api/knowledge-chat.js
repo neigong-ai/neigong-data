@@ -15,7 +15,7 @@ import {
   estimateTokenCount,
   extractKeywords,
 } from '../engines/pageindex.js';
-import { runReadOnlyQuery } from '../engines/datasource.js';
+import { runReadOnlyQuery, assertReadOnlySql } from '../engines/datasource.js';
 import { inferChartSpec } from '../engines/dsh-runtime.js';
 import { loadDatasourceMaskRules, applyColumnMasking } from '../core/crypto.js';
 
@@ -838,19 +838,77 @@ export function createKnowledgeChatApiPlugin({ pool, storageDir = '' }) {
           `SELECT m.*, s.target_id FROM public.ng_messages m JOIN public.ng_sessions s ON s.id = m.session_id WHERE m.id=$1 AND m.project_id=$2`,
           [p.messageId, p.projectId],
         );
-        if (!mRows.length || !mRows[0].sql_query) return fail(res, 400, '该消息不包含可沉淀的 SQL');
+        if (!mRows.length) return fail(res, 404, '消息记录不存在');
         const msg = mRows[0];
+        const rawSql = String(b.sql_query ?? msg.sql_query ?? '').trim();
+        if (!rawSql) return fail(res, 400, '该消息不包含可沉淀的 SQL，请补充纠偏后的只读 SQL');
+        const safeSql = assertReadOnlySql(rawSql);
         const { rows: prevRows } = await pool.query(
           `SELECT content FROM public.ng_messages WHERE session_id=$1 AND role='user' AND created_at <= $2 ORDER BY created_at DESC LIMIT 1`,
           [msg.session_id, msg.created_at],
         );
         const question = String(b.question || prevRows[0]?.content || '问答沉淀样例').trim();
+        const explanation = String(
+          b.explanation || (b.sql_query && b.sql_query !== msg.sql_query
+            ? '由人工纠偏后从反馈飞轮沉淀至 Vanna SQL 样例库'
+            : '由智能问答/反馈闭环一键沉淀至 Vanna SQL 样例库'),
+        ).trim();
+        const tags = Array.isArray(b.tags)
+          ? b.tags.map((t) => String(t || '').trim()).filter(Boolean)
+          : ['feedback_flywheel'];
         const { rows } = await pool.query(
-          `INSERT INTO public.ng_sql_examples(id, project_id, datasource_id, question, sql_query, explanation, source, created_by)
-           VALUES ($1,$2,$3,$4,$5,$6,'chat',$7) RETURNING *`,
-          [randomUUID(), p.projectId, b.datasource_id || msg.target_id || null, question, msg.sql_query, '由智能问答/反馈闭环一键沉淀至 Vanna SQL 样例库', principal.userId],
+          `INSERT INTO public.ng_sql_examples(id, project_id, datasource_id, question, sql_query, explanation, tags_json, source, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'chat',$8) RETURNING *`,
+          [randomUUID(), p.projectId, b.datasource_id || msg.target_id || null, question, safeSql, explanation, JSON.stringify(tags), principal.userId],
         );
-        ok(res, rows[0], '已一键沉淀至 SQL 样例库');
+        // Automatically mark feedback resolved in the flywheel
+        const rawNote = String(msg.feedback_note || '');
+        const resolvedNote = rawNote.startsWith('[resolved]')
+          ? rawNote
+          : `[resolved] ${rawNote || '已沉淀为 SQL 样例'}`.trim();
+        await pool.query(
+          `UPDATE public.ng_messages SET feedback_note=$3 WHERE id=$1 AND project_id=$2`,
+          [p.messageId, p.projectId, resolvedNote],
+        );
+        ok(res, { ...rows[0], resolved: true }, '已沉淀至 SQL 样例库并自动标记反馈闭环');
+      });
+
+      reg('POST', '/api/projects/:projectId/messages/:messageId/promote-memory', async (req, res, p) => {
+        const principal = await ctx.identity.authorizeRequest(req.headers, p.projectId, { permissions: ['data_manage'] });
+        const b = await readJsonBody(req).catch(() => ({}));
+        const { rows: mRows } = await pool.query(
+          `SELECT id, feedback_note FROM public.ng_messages WHERE id=$1 AND project_id=$2`,
+          [p.messageId, p.projectId],
+        );
+        if (!mRows.length) return fail(res, 404, '消息记录不存在');
+        const phrase = String(b.phrase || '').trim();
+        const canonicalValue = String(b.canonical_value || '').trim();
+        if (!phrase || !canonicalValue) {
+          return fail(res, 422, '请填写业务口语词（phrase）与规范口径（canonical_value）');
+        }
+        const { rows } = await pool.query(
+          `INSERT INTO public.ng_memories(id, project_id, phrase, canonical_value, target_table, target_column, notes, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+          [
+            randomUUID(),
+            p.projectId,
+            phrase,
+            canonicalValue,
+            String(b.target_table || '').trim(),
+            String(b.target_column || '').trim(),
+            String(b.notes || '由问答反馈飞轮沉淀的口径消歧规则').trim(),
+            principal.userId,
+          ],
+        );
+        const rawNote = String(mRows[0].feedback_note || '');
+        const resolvedNote = rawNote.startsWith('[resolved]')
+          ? rawNote
+          : `[resolved] ${rawNote || `已沉淀业务记忆「${phrase} → ${canonicalValue}」`}`.trim();
+        await pool.query(
+          `UPDATE public.ng_messages SET feedback_note=$3 WHERE id=$1 AND project_id=$2`,
+          [p.messageId, p.projectId, resolvedNote],
+        );
+        ok(res, { ...rows[0], resolved: true }, '已沉淀为业务消歧记忆并自动标记反馈闭环');
       });
     },
   };

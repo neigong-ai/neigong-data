@@ -515,6 +515,7 @@ export function createOpenApiPlugin({ pool }) {
             },
             user,
             role,
+            jwtPayload: payload,
           };
         }
 
@@ -612,6 +613,16 @@ export function createOpenApiPlugin({ pool }) {
           return reqId || null;
         };
 
+        const rlsContext = caller.authType === 'ee_jwt_user'
+          ? {
+              isAdmin: Boolean(caller.user?.is_admin || caller.role === 'project_admin'),
+              dept: String(caller.jwtPayload?.dept || '').trim(),
+              username: String(caller.user?.username || caller.jwtPayload?.preferred_username || '').trim(),
+              email: String(caller.user?.email || caller.jwtPayload?.email || '').trim(),
+              sub: String(caller.jwtPayload?.sub || caller.user?.id || '').trim(),
+            }
+          : null;
+
         try {
           let structured = null;
           let summaryText = '';
@@ -627,7 +638,7 @@ export function createOpenApiPlugin({ pool }) {
             const dsIds = dsRows.rows.map((d) => d.id);
             const tblRows = dsIds.length
               ? await pool.query(
-                `SELECT datasource_id, schema_name, table_name, display_name, description, row_count, columns_json
+                `SELECT datasource_id, schema_name, table_name, display_name, description, row_count, columns_json, rls_column, rls_claim, rls_bypass_admin
                  FROM public.ng_table_schemas WHERE project_id=$1 AND is_enabled=TRUE AND datasource_id = ANY($2::text[]) ORDER BY table_name`,
                 [p.projectId, dsIds],
               )
@@ -730,14 +741,17 @@ export function createOpenApiPlugin({ pool }) {
             const dsId = await resolveScopedDs(args.datasource_id);
             if (!dsId) throw new Error('当前服务无可用数据源');
             const sql = String(args.sql || '').trim();
-            const resSql = await ctx.neigongAgent.toolRunReadOnlySql({ project_id: p.projectId, datasource_id: dsId, sql });
+            const resSql = await ctx.neigongAgent.toolRunReadOnlySql({ project_id: p.projectId, datasource_id: dsId, sql, rlsContext });
             structured = capStructuredRows({ datasource_id: dsId, sql, ...resSql }, 100);
-            summaryText = `只读 SQL 执行成功，返回 ${resSql.rows.length} 行${resSql.masked_columns?.length ? `（已自动脱敏：${resSql.masked_columns.join(', ')}）` : ''}。\n${JSON.stringify(resSql.rows.slice(0, 20), null, 2)}`;
+            const rlsSummary = resSql.rls_applied?.length
+              ? `（行级安全：${resSql.rls_applied.map((r) => (r.bypassed ? `${r.table} 管理员豁免` : `${r.table}.${r.column}=${r.value}`)).join(', ')}）`
+              : '';
+            summaryText = `只读 SQL 执行成功，返回 ${resSql.rows.length} 行${resSql.masked_columns?.length ? `（已自动脱敏：${resSql.masked_columns.join(', ')}）` : ''}${rlsSummary}。\n${JSON.stringify(resSql.rows.slice(0, 20), null, 2)}`;
           } else if (toolName === 'ask_data') {
             const dsId = await resolveScopedDs(args.datasource_id);
             const question = String(args.question || '').trim();
             if (!question) throw new Error('question 不能为空');
-            const answer = await ctx.neigongAgent.askData({ projectId: p.projectId, userId: null, sessionId: null, question, datasourceId: dsId });
+            const answer = await ctx.neigongAgent.askData({ projectId: p.projectId, userId: caller.user?.id || null, sessionId: null, question, datasourceId: dsId, rlsContext });
             structured = capStructuredRows({ mode: 'ask_data', datasource_id: dsId, ...answer }, 100);
             summaryText = answer.content;
           } else if (toolName === 'ask_doc') {
@@ -764,7 +778,7 @@ export function createOpenApiPlugin({ pool }) {
             const kbId = await resolveScopedKb(args.kb_id);
             const question = String(args.question || '').trim();
             if (!question) throw new Error('question 不能为空');
-            const answer = await ctx.neigongAgent.askHybrid({ projectId: p.projectId, userId: null, sessionId: null, question, datasourceId: dsId, kbId });
+            const answer = await ctx.neigongAgent.askHybrid({ projectId: p.projectId, userId: caller.user?.id || null, sessionId: null, question, datasourceId: dsId, kbId, rlsContext });
             structured = capStructuredRows({ mode: 'hybrid', datasource_id: dsId, kb_id: kbId, ...answer }, 100);
             summaryText = answer.content;
           }

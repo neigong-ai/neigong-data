@@ -183,6 +183,9 @@
               </div>
             </div>
             <div class="ng-row-meta">
+              <span v-if="row.rls_column" class="ng-chip ng-chip--green" title="已启用基于内功台 ee_jwt 的 SQL 级行级安全隔离">
+                <span class="ng-dot green"></span>RLS: {{ row.rls_column }} ← {{ row.rls_claim || 'dept' }}
+              </span>
               <span class="ng-chip ng-mono">{{ (row.columns_json || []).length }} 列 · {{ row.row_count ?? 0 }} 行</span>
               <button class="ng-ghost-btn ng-ghost-btn--bordered" @click="openTableEditor(row, 'schema')">
                 {{ canManage ? '标注与预览 →' : '查看与预览 →' }}
@@ -583,6 +586,45 @@
           <el-form-item label="表业务说明（自动注入 DSH Agent 语义上下文）">
             <el-input v-model="tableDrawer.description" type="textarea" :rows="2" :disabled="!canManage" />
           </el-form-item>
+
+          <div class="ng-rls-box">
+            <div class="ng-rls-head">
+              <div>
+                <div class="ng-rls-title">行级安全隔离（Row-Level Security · ee_jwt 实名保权）</div>
+                <div class="ng-rls-desc">通过内功台 ee_jwt 调用时，在 SQL 子查询层自动注入行级过滤，缺失身份属性时强制 Fail-Closed 拦截。</div>
+              </div>
+              <span class="ng-chip" :class="tableDrawer.rls_column ? 'ng-chip--green' : ''">
+                <span class="ng-dot" :class="tableDrawer.rls_column ? 'green' : ''"></span>
+                {{ tableDrawer.rls_column ? '已启用' : '未启用' }}
+              </span>
+            </div>
+            <div class="ng-rls-grid">
+              <el-form-item label="行级隔离字段（物理列）" style="margin-bottom: 0">
+                <el-select v-model="tableDrawer.rls_column" clearable style="width: 100%" :disabled="!canManage" placeholder="不启用行级隔离">
+                  <el-option
+                    v-for="c in tableDrawer.columns"
+                    :key="c.name"
+                    :label="c.display_name ? `${c.name} (${c.display_name})` : c.name"
+                    :value="c.name"
+                  />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="绑定 ee_jwt 身份属性" style="margin-bottom: 0">
+                <el-select v-model="tableDrawer.rls_claim" style="width: 100%" :disabled="!canManage || !tableDrawer.rls_column">
+                  <el-option label="所属部门 (dept)" value="dept" />
+                  <el-option label="员工账号 (username)" value="username" />
+                  <el-option label="企业邮箱 (email)" value="email" />
+                  <el-option label="用户唯一标识 (sub)" value="sub" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="管理员豁免（查看全量）" style="margin-bottom: 0">
+                <div style="display: flex; align-items: center; height: 24px; gap: 8px">
+                  <el-switch v-model="tableDrawer.rls_bypass_admin" size="small" :disabled="!canManage || !tableDrawer.rls_column" />
+                  <span style="font-size: 12px; color: var(--ng-ink-muted)">{{ tableDrawer.rls_bypass_admin ? '允许管理员查看全量' : '管理员同样受限' }}</span>
+                </div>
+              </el-form-item>
+            </div>
+          </div>
         </el-form>
 
         <div class="ng-toolbar" style="margin-top: 6px">
@@ -1049,6 +1091,9 @@ const tableDrawer = reactive({
   display_name: '',
   primary_time_column: '',
   description: '',
+  rls_column: '',
+  rls_claim: 'dept',
+  rls_bypass_admin: true,
   columns: [],
   previewLoading: false,
   previewError: '',
@@ -1063,6 +1108,9 @@ function openTableEditor(row, startTab = 'schema') {
   tableDrawer.display_name = row.display_name || '';
   tableDrawer.primary_time_column = row.primary_time_column || '';
   tableDrawer.description = row.description || '';
+  tableDrawer.rls_column = row.rls_column || '';
+  tableDrawer.rls_claim = row.rls_claim || 'dept';
+  tableDrawer.rls_bypass_admin = row.rls_bypass_admin !== false;
   tableDrawer.columns = JSON.parse(JSON.stringify(row.columns_json || []));
   tableDrawer.preview = null;
   tableDrawer.previewError = '';
@@ -1108,10 +1156,13 @@ async function saveTableSemantics() {
       display_name: tableDrawer.display_name,
       primary_time_column: tableDrawer.primary_time_column,
       description: tableDrawer.description,
+      rls_column: tableDrawer.rls_column || '',
+      rls_claim: tableDrawer.rls_claim || 'dept',
+      rls_bypass_admin: Boolean(tableDrawer.rls_bypass_admin),
       columns_json: tableDrawer.columns,
     });
     tableDrawer.visible = false;
-    ElMessage.success('表与字段语义已保存');
+    ElMessage.success('表语义与行级安全策略已保存');
     await loadDatasourceDetails(activeDs.value);
   } catch (err) {
     ElMessage.error(err.message);
@@ -1724,5 +1775,40 @@ onMounted(loadDatasources);
   border: 1px solid #fecdd3;
   color: #be123c;
   font-size: 12.5px;
+}
+
+.ng-rls-box {
+  margin: 4px 0 14px;
+  padding: 13px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--ng-border);
+  background: #fafafa;
+}
+
+.ng-rls-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.ng-rls-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ng-ink);
+}
+
+.ng-rls-desc {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--ng-ink-muted);
+  line-height: 1.5;
+}
+
+.ng-rls-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 12px;
 }
 </style>
