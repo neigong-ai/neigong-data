@@ -12,7 +12,7 @@
 [![MCP](https://img.shields.io/badge/Protocol-MCP%202025--03--26-2563eb.svg)](https://modelcontextprotocol.io/)
 [![DSH Kernel](https://img.shields.io/badge/Kernel-DeepSeek%20DSH-10b981.svg)](https://github.com/neigong-ai/neigong-data)
 
-**简体中文** | [English](./README_EN.md)
+**简体中文** | [English](./README_EN.md) | [结构化文档中心（01–08）](./docs/README.md)
 
 </div>
 
