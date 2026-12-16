@@ -485,8 +485,11 @@ export function createDatasourcesSemanticsApiPlugin({ pool, storageDir }) {
           [p.projectId, dsId],
         );
         let passed = 0;
+        let totalLatencyMs = 0;
+        const suiteStarted = Date.now();
         const results = [];
         for (const c of cases) {
+          const t0 = Date.now();
           const out = await ctx.neigongAgent.askData({
             projectId: p.projectId,
             userId: principal.userId,
@@ -494,7 +497,10 @@ export function createDatasourcesSemanticsApiPlugin({ pool, storageDir }) {
             question: c.question,
             datasourceId: c.datasource_id || dsId,
           });
-          const hasRows = Boolean(out.result && out.result.total_rows >= 0);
+          const latencyMs = Date.now() - t0;
+          totalLatencyMs += latencyMs;
+          const rowCount = Number(out.result?.total_rows ?? out.result?.rows?.length ?? 0);
+          const hasRows = Boolean(out.result && rowCount >= 0);
           const expectedHint = String(c.expected_answer || '').trim();
           const answerMatched = !expectedHint || out.content.includes(expectedHint) || JSON.stringify(out.result?.rows || []).includes(expectedHint);
           const okCase = hasRows && answerMatched;
@@ -504,9 +510,33 @@ export function createDatasourcesSemanticsApiPlugin({ pool, storageDir }) {
             `UPDATE public.ng_benchmarks SET last_status=$2, last_sql=$3, last_answer=$4, last_score=$5, last_run_at=NOW(), updated_at=NOW() WHERE id=$1`,
             [c.id, okCase ? 'passed' : 'failed', out.sql_query || '', out.content.slice(0, 600), score],
           );
-          results.push({ id: c.id, question: c.question, status: okCase ? 'passed' : 'failed', score, sql: out.sql_query });
+          results.push({
+            id: c.id,
+            question: c.question,
+            status: okCase ? 'passed' : 'failed',
+            score,
+            latency_ms: latencyMs,
+            row_count: rowCount,
+            sql: out.sql_query || '',
+            expected_answer: expectedHint,
+          });
         }
-        ok(res, { total: cases.length, passed, pass_rate: cases.length ? Number((passed / cases.length).toFixed(2)) : 0, results }, '评测跑分已完成');
+        const totalDurationMs = Date.now() - suiteStarted;
+        const avgLatencyMs = cases.length ? Math.round(totalLatencyMs / cases.length) : 0;
+        ok(
+          res,
+          {
+            total: cases.length,
+            passed,
+            failed: cases.length - passed,
+            pass_rate: cases.length ? Number((passed / cases.length).toFixed(2)) : 0,
+            avg_latency_ms: avgLatencyMs,
+            total_duration_ms: totalDurationMs,
+            executed_at: new Date().toISOString(),
+            results,
+          },
+          '评测跑分已完成',
+        );
       });
 
       // ---- Agent Settings ----

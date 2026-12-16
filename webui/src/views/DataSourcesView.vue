@@ -370,6 +370,9 @@
               <span class="ng-dot green"></span>
               通过率 {{ Math.round(benchmarkSummary.pass_rate * 100) }}%（{{ benchmarkSummary.passed }}/{{ benchmarkSummary.total }}）
             </span>
+            <span v-if="benchmarkSummary?.avg_latency_ms != null" class="ng-chip ng-mono">
+              均耗时 {{ benchmarkSummary.avg_latency_ms }} ms · 总计 {{ benchmarkSummary.total_duration_ms }} ms
+            </span>
           </div>
           <div class="ng-actions">
             <el-button v-if="canManage" size="small" @click="benchmarkDialog = true">+ 新增评测题</el-button>
@@ -381,18 +384,22 @@
           <div v-for="row in benchmarks" :key="row.id" class="ng-list-row">
             <div class="ng-row-id">
               <div class="ng-row-text">
-                <div class="ng-row-title">
+                <div class="ng-row-title" style="flex-wrap: wrap">
                   <span>{{ row.question }}</span>
                   <span class="ng-chip" :class="row.last_status === 'passed' ? 'ng-chip--green' : row.last_status === 'failed' ? 'ng-chip--red' : 'ng-chip--amber'">
                     <span class="ng-dot" :class="row.last_status === 'passed' ? 'green' : row.last_status === 'failed' ? 'red' : 'amber'"></span>
                     {{ row.last_status === 'passed' ? '通过' : row.last_status === 'failed' ? '失败' : '未运行' }}
                   </span>
                   <span v-if="row.last_score != null" class="ng-chip ng-mono">{{ Math.round(row.last_score * 100) }}%</span>
+                  <span v-if="row.last_run_at" class="ng-chip ng-mono">{{ String(row.last_run_at).replace('T', ' ').slice(0, 16) }}</span>
                 </div>
                 <div v-if="row.last_sql" class="ng-row-sub ng-mono">{{ row.last_sql }}</div>
               </div>
             </div>
-            <button v-if="canManage" class="ng-ghost-btn ng-ghost-btn--danger" @click="deleteSemantic('benchmarks', row.id)">删除</button>
+            <div class="ng-row-actions">
+              <button v-if="row.last_sql" class="ng-ghost-btn ng-ghost-btn--bordered" @click="openSqlInConsole(row.last_sql)">在控制台复现</button>
+              <button v-if="canManage" class="ng-ghost-btn ng-ghost-btn--danger" @click="deleteSemantic('benchmarks', row.id)">删除</button>
+            </div>
           </div>
         </div>
       </div>
