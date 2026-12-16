@@ -26,7 +26,7 @@ export function assertReadOnlySql(sql) {
 }
 
 export const SUPPORTED_DB_TYPES = Object.freeze([
-  { type: 'postgresql', label: 'PostgreSQL', defaultPort: 5432, mode: 'network', description: 'PostgreSQL / VexDB-Lite 关系型数据库' },
+  { type: 'postgresql', label: 'PostgreSQL', defaultPort: 5432, mode: 'network', description: 'PostgreSQL 关系型数据库' },
   { type: 'mysql', label: 'MySQL', defaultPort: 3306, mode: 'network', description: 'MySQL / MariaDB 关系型数据库' },
   { type: 'sqlite', label: 'SQLite', defaultPort: null, mode: 'file', description: '本地 SQLite 数据库或 CSV/Excel 导入库' },
   { type: 'duckdb', label: 'DuckDB', defaultPort: null, mode: 'file', description: '高性能分析型嵌入式 DuckDB 数据库' },

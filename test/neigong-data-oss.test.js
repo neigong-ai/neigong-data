@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createSign, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -444,18 +446,33 @@ test('NeiGong-Data Clean-Room Open-Source Platform: 20-Table Schema + DSH Tools 
 
     const mcpToolsFull = await mcpCall('ngk_demo_neigong_oss_2026', 'tools/list');
     const toolNames = mcpToolsFull.result.tools.map((t) => t.name);
-    for (const expected of ['ask_hybrid', 'ask_data', 'list_tables', 'run_readonly_sql', 'ask_doc', 'search_documents']) {
+    for (const expected of ['ask_hybrid', 'ask_data', 'list_tables', 'list_metrics', 'run_readonly_sql', 'ask_doc', 'list_documents', 'search_documents']) {
       assert.ok(toolNames.includes(expected), `Missing MCP tool: ${expected}`);
     }
+    assert.ok(
+      mcpToolsFull.result.tools.every((t) => t.annotations?.readOnlyHint === true),
+      'All NeiGong-Data MCP tools should advertise readOnlyHint=true',
+    );
 
     const mcpToolsScoped = await mcpCall(scopedGroup.api_key, 'tools/list');
     assert.ok(!mcpToolsScoped.result.tools.some((t) => t.name === 'ask_doc'));
+    assert.ok(!mcpToolsScoped.result.tools.some((t) => t.name === 'list_documents'));
     const mcpForbiddenTool = await mcpCall(scopedGroup.api_key, 'tools/call', { name: 'ask_doc', arguments: { question: '差旅标准' } });
     assert.equal(mcpForbiddenTool.error.code, -32003);
 
     const mcpListTables = await mcpCall('ngk_demo_neigong_oss_2026', 'tools/call', { name: 'list_tables', arguments: {} });
     assert.equal(mcpListTables.result.isError, false);
     assert.ok(mcpListTables.result.structuredContent.tables.length >= 2);
+
+    const mcpListMetrics = await mcpCall('ngk_demo_neigong_oss_2026', 'tools/call', { name: 'list_metrics', arguments: {} });
+    assert.equal(mcpListMetrics.result.isError, false);
+    assert.ok(Array.isArray(mcpListMetrics.result.structuredContent.metrics));
+    assert.ok(mcpListMetrics.result.structuredContent.metrics.length >= 1);
+
+    const mcpListDocs = await mcpCall('ngk_demo_neigong_oss_2026', 'tools/call', { name: 'list_documents', arguments: {} });
+    assert.equal(mcpListDocs.result.isError, false);
+    assert.ok(Array.isArray(mcpListDocs.result.structuredContent.knowledge_bases));
+    assert.ok(mcpListDocs.result.structuredContent.documents.length >= 1);
 
     // Hybrid Auto Ask (Data + Policy Document combined in one turn!)
     const mcpHybrid = await mcpCall('ngk_demo_neigong_oss_2026', 'tools/call', {
@@ -509,6 +526,81 @@ test('NeiGong-Data Clean-Room Open-Source Platform: 20-Table Schema + DSH Tools 
     assert.ok(insights.data.summary.total_calls >= 3);
     assert.ok(Array.isArray(insights.data.daily_trend) && insights.data.daily_trend.length >= 1);
     assert.ok(Array.isArray(insights.data.by_project) && insights.data.by_project.length >= 1);
+
+    // 11. DSH-NeiGong Outbound `ee_jwt` RS256 JWKS Real-User Auth & Fail-Closed Isolation
+    const b64u = (v) => Buffer.from(v).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'data-kid-1', use: 'sig', alg: 'RS256' };
+    const jwksServer = http.createServer((req, res) => {
+      if (req.url === '/.well-known/jwks.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ keys: [jwk] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => jwksServer.listen(0, '127.0.0.1', resolve));
+    const jwksIssuer = `http://127.0.0.1:${jwksServer.address().port}`;
+    const signJwt = (payload) => {
+      const body = `${b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'data-kid-1' }))}.${b64u(JSON.stringify(payload))}`;
+      const signer = createSign('RSA-SHA256');
+      signer.update(body);
+      signer.end();
+      return `${body}.${b64u(signer.sign(privateKey))}`;
+    };
+
+    const prevIssuer = process.env.NEIGONG_EE_ISSUER;
+    const prevAud = process.env.NEIGONG_EE_AUDIENCE;
+    process.env.NEIGONG_EE_ISSUER = jwksIssuer;
+    process.env.NEIGONG_EE_AUDIENCE = 'neigong-data';
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const makeDataJwt = (extra) => signJwt({ iss: jwksIssuer, aud: 'neigong-data', iat: nowSec, exp: nowSec + 300, ...extra });
+
+      const mcpJwt = async (jwt, method, params = {}) => {
+        const res = await fetch(`${origin}/api/mcp/v1/projects/${pid}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        });
+        return { status: res.status, json: await res.json() };
+      };
+
+      // System discovery token: initialize (with instructions) & tools/list succeed, tools/call blocked (-32003)
+      const sysJwt = makeDataJwt({ sub: 'system', sys: true });
+      const sysInit = await mcpJwt(sysJwt, 'initialize');
+      assert.equal(sysInit.status, 200);
+      assert.ok(String(sysInit.json.result.instructions || '').includes('NeiGong-Data'));
+      const sysList = await mcpJwt(sysJwt, 'tools/list');
+      assert.equal(sysList.json.result.tools.length, 8);
+      const sysBlocked = await mcpJwt(sysJwt, 'tools/call', { name: 'list_tables', arguments: {} });
+      assert.equal(sysBlocked.json.error.code, -32003);
+
+      // Active admin user succeeds and returns verified caller metadata
+      const adminJwt = makeDataJwt({ sub: 'u_admin', preferred_username: 'admin' });
+      const adminCall = await mcpJwt(adminJwt, 'tools/call', { name: 'list_tables', arguments: {} });
+      assert.equal(adminCall.status, 200);
+      assert.equal(adminCall.json.result.isError, false);
+      assert.equal(adminCall.json.result.structuredContent.caller.username, 'admin');
+
+      // Ghost user rejected Fail-Closed (403 / -32003)
+      const ghostJwt = makeDataJwt({ sub: 'u_ghost', preferred_username: 'ghost_nonmember' });
+      const ghostRes = await mcpJwt(ghostJwt, 'tools/list');
+      assert.equal(ghostRes.status, 403);
+      assert.equal(ghostRes.json.error.code, -32003);
+
+      // Wrong aud rejected (401)
+      const badAudJwt = makeDataJwt({ sub: 'u_admin', preferred_username: 'admin', aud: 'other-service' });
+      const badAudRes = await mcpJwt(badAudJwt, 'tools/list');
+      assert.equal(badAudRes.status, 401);
+    } finally {
+      if (prevIssuer === undefined) delete process.env.NEIGONG_EE_ISSUER;
+      else process.env.NEIGONG_EE_ISSUER = prevIssuer;
+      if (prevAud === undefined) delete process.env.NEIGONG_EE_AUDIENCE;
+      else process.env.NEIGONG_EE_AUDIENCE = prevAud;
+      await new Promise((resolve) => jwksServer.close(resolve));
+    }
   } finally {
     if (host) await host.close();
     await pool.end();

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ok, fail, readJsonBody, sendJson } from '../core/http.js';
+import { getEeJwtConfig, extractEeJwtCandidate, looksLikeJwt, verifyEeJwt } from '../core/ee-jwt.js';
 
 function makeApiKey() {
   return `ngk_${randomBytes(20).toString('hex')}`;
@@ -262,6 +263,38 @@ export function createOpenApiPlugin({ pool }) {
       });
 
       // ==================== Native Streamable HTTP MCP Server (JSON-RPC 2.0) ====================
+      const READ_ONLY_ANNOTATIONS = Object.freeze({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+
+      const capStructuredRows = (payload, maxRows = 100) => {
+        if (!payload || typeof payload !== 'object') return payload;
+        let out = payload;
+        if (Array.isArray(out.rows) && out.rows.length > maxRows) {
+          out = {
+            ...out,
+            total_rows: out.rows.length,
+            truncated: true,
+            rows: out.rows.slice(0, maxRows),
+          };
+        }
+        if (out.result && Array.isArray(out.result.rows) && out.result.rows.length > maxRows) {
+          out = {
+            ...out,
+            result: {
+              ...out.result,
+              total_rows: out.result.rows.length,
+              truncated: true,
+              rows: out.result.rows.slice(0, maxRows),
+            },
+          };
+        }
+        return out;
+      };
+
       const buildScopedMcpTools = (group) => {
         const modes = asStringArray(group.allowed_modes_json, ['ask_data', 'ask_doc']);
         const tools = [];
@@ -269,6 +302,7 @@ export function createOpenApiPlugin({ pool }) {
           tools.push({
             name: 'ask_hybrid',
             description: `在发布组「${group.name}」授权范围内智能混合问答：自动判断查数据库、查文档知识库，或两者并行给出数据图表与原件页码依据。`,
+            annotations: READ_ONLY_ANNOTATIONS,
             inputSchema: {
               type: 'object',
               required: ['question'],
@@ -285,6 +319,7 @@ export function createOpenApiPlugin({ pool }) {
             {
               name: 'ask_data',
               description: `基于授权数据源与语义层（MDL/指标/样例）执行自然语言只读问数，返回结论、SQL 与脱敏后的明细数据。`,
+              annotations: READ_ONLY_ANNOTATIONS,
               inputSchema: {
                 type: 'object',
                 required: ['question'],
@@ -297,6 +332,18 @@ export function createOpenApiPlugin({ pool }) {
             {
               name: 'list_tables',
               description: '列出当前 MCP 服务已授权的数据源、AI 可见物理表、中文业务名及字段脱敏策略。',
+              annotations: READ_ONLY_ANNOTATIONS,
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  datasource_id: { type: 'string', description: '可选：按数据源过滤' },
+                },
+              },
+            },
+            {
+              name: 'list_metrics',
+              description: '列出当前 MCP 服务已授权的业务指标定义、业务词典、精选提问样例及推荐问题。',
+              annotations: READ_ONLY_ANNOTATIONS,
               inputSchema: {
                 type: 'object',
                 properties: {
@@ -307,6 +354,7 @@ export function createOpenApiPlugin({ pool }) {
             {
               name: 'run_readonly_sql',
               description: '在授权数据源上执行严格只读 SELECT SQL（自动执行字段级脱敏护栏）。',
+              annotations: READ_ONLY_ANNOTATIONS,
               inputSchema: {
                 type: 'object',
                 required: ['sql'],
@@ -323,6 +371,7 @@ export function createOpenApiPlugin({ pool }) {
             {
               name: 'ask_doc',
               description: '在授权文档知识库中检索制度、手册与规范，返回带精确文档名与页码引用的答复。',
+              annotations: READ_ONLY_ANNOTATIONS,
               inputSchema: {
                 type: 'object',
                 required: ['question'],
@@ -333,8 +382,20 @@ export function createOpenApiPlugin({ pool }) {
               },
             },
             {
+              name: 'list_documents',
+              description: '列出当前 MCP 服务已授权的知识库与文档清单、页数、解析状态及章节目录摘要。',
+              annotations: READ_ONLY_ANNOTATIONS,
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  kb_id: { type: 'string', description: '可选：按知识库过滤' },
+                },
+              },
+            },
+            {
               name: 'search_documents',
               description: '使用 BM25 + 向量 + 章节目录三路 RRF 混合检索，直接返回高相关原件段落与页码。',
+              annotations: READ_ONLY_ANNOTATIONS,
               inputSchema: {
                 type: 'object',
                 required: ['query'],
@@ -354,14 +415,127 @@ export function createOpenApiPlugin({ pool }) {
       const mcpRpcError = (res, id, code, message, httpStatus = 200) =>
         sendJson(res, httpStatus, { jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 
+      const authenticateMcpCaller = async (req, projectId) => {
+        // 1. Static publish-group key (ngk_...)
+        const xKey = req.headers['x-api-key'];
+        const auth = String(req.headers.authorization || '');
+        const bearerKey = /^Bearer\s+(ngk_[^\s]+)$/i.exec(auth)?.[1];
+        const apiKey = String(xKey || bearerKey || '').trim();
+        if (apiKey && !looksLikeJwt(apiKey)) {
+          const { rows } = await pool.query(
+            `SELECT * FROM public.ng_publish_groups WHERE api_key=$1 AND project_id=$2 AND is_enabled=TRUE LIMIT 1`,
+            [apiKey, projectId],
+          );
+          if (!rows.length) {
+            throw Object.assign(new Error('无效或已停用的 MCP 发布组凭证'), { status: 403, rpcCode: -32001 });
+          }
+          return {
+            authType: 'api_key',
+            isSystem: false,
+            group: rows[0],
+            user: null,
+            role: 'publish_group',
+          };
+        }
+
+        // 2. DSH-NeiGong outbound `ee_jwt` (RS256 JWKS real per-user identity & fail-closed membership check)
+        const eeCfg = getEeJwtConfig();
+        const jwtCandidate =
+          extractEeJwtCandidate(req, eeCfg.header_name) ||
+          (eeCfg.header_name !== 'authorization' ? extractEeJwtCandidate(req, 'authorization') : '');
+
+        if (jwtCandidate && looksLikeJwt(jwtCandidate)) {
+          const payload = await verifyEeJwt(jwtCandidate, eeCfg);
+          if (payload.sys === true || String(payload.sub || '').toLowerCase() === 'system') {
+            return {
+              authType: 'ee_jwt_system',
+              isSystem: true,
+              group: {
+                id: 'ee_jwt_system',
+                name: '内功台系统发现通道（ee_jwt system）',
+                allowed_modes_json: ['ask_data', 'ask_doc'],
+                bound_datasource_ids_json: [],
+                bound_kb_ids_json: [],
+              },
+              user: null,
+              role: 'system',
+            };
+          }
+
+          const preferredUsername = String(payload.preferred_username || '').trim();
+          const email = String(payload.email || '').trim();
+          const sub = String(payload.sub || '').trim();
+          const { rows: uRows } = await pool.query(
+            `SELECT id, username, full_name, email, is_admin, is_active
+             FROM public.ng_users
+             WHERE ($1 <> '' AND lower(username) = lower($1))
+                OR ($2 <> '' AND lower(email) = lower($2))
+                OR ($3 <> '' AND lower(username) = lower($3))
+             LIMIT 1`,
+            [preferredUsername, email, sub],
+          );
+          if (!uRows.length) {
+            throw Object.assign(
+              new Error(`身份保权拦截（Fail-Closed）：未匹配到账号「${preferredUsername || email || sub || '未知'}」`),
+              { status: 403, rpcCode: -32003 },
+            );
+          }
+          const user = uRows[0];
+          if (user.is_active === false) {
+            throw Object.assign(
+              new Error(`身份保权拦截：账号 ${user.username} 已停用，禁止调用 NeiGong-Data MCP`),
+              { status: 403, rpcCode: -32003 },
+            );
+          }
+
+          let role = user.is_admin ? 'project_admin' : '';
+          if (!role) {
+            const { rows: mRows } = await pool.query(
+              `SELECT role FROM public.ng_project_members WHERE project_id=$1 AND user_id=$2 LIMIT 1`,
+              [projectId, user.id],
+            );
+            role = mRows[0]?.role || '';
+          }
+          if (!role) {
+            throw Object.assign(
+              new Error(`身份保权拦截（Fail-Closed）：账号 ${user.username} 未加入该项目，禁止调用 MCP`),
+              { status: 403, rpcCode: -32003 },
+            );
+          }
+
+          return {
+            authType: 'ee_jwt_user',
+            isSystem: false,
+            group: {
+              id: `ee:${user.id}`,
+              name: `内功台实名保权（${user.full_name || user.username}）`,
+              allowed_modes_json: ['ask_data', 'ask_doc'],
+              bound_datasource_ids_json: [],
+              bound_kb_ids_json: [],
+            },
+            user,
+            role,
+          };
+        }
+
+        throw Object.assign(new Error('缺少有效凭证（X-API-Key / Bearer ngk_... / 内功台 ee_jwt）'), {
+          status: 401,
+          rpcCode: -32001,
+        });
+      };
+
+      const DATA_MCP_INSTRUCTIONS =
+        'NeiGong-Data 开源企业级只读问数与 PageIndex 文档检索服务：全部工具均为严格只读（readOnlyHint=true），自动执行字段级脱敏护栏，支持发布组静态令牌与内功台 ee_jwt 实名保权调用。';
+
       reg('POST', '/api/mcp/v1/projects/:projectId', async (req, res, p) => {
         const started = Date.now();
-        let group;
+        let caller;
         try {
-          group = await authenticatePublishKey(req, p.projectId);
+          caller = await authenticateMcpCaller(req, p.projectId);
         } catch (err) {
-          return mcpRpcError(res, null, -32001, err.message, err.status || 401);
+          return mcpRpcError(res, null, err.rpcCode || -32001, err.message, err.status || 401);
         }
+        const group = caller.group;
 
         const rpc = await readJsonBody(req);
         const id = rpc?.id ?? null;
@@ -372,7 +546,13 @@ export function createOpenApiPlugin({ pool }) {
           return mcpRpcResult(res, id, {
             protocolVersion: '2025-03-26',
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: 'neigong-data-mcp', version: '1.0.0', publish_group: group.name },
+            serverInfo: {
+              name: 'neigong-data-mcp',
+              version: '1.1.0',
+              publish_group: group.name,
+              auth_type: caller.authType,
+            },
+            instructions: DATA_MCP_INSTRUCTIONS,
           });
         }
         if (method === 'notifications/initialized') {
@@ -388,6 +568,14 @@ export function createOpenApiPlugin({ pool }) {
         }
         if (method !== 'tools/call') {
           return mcpRpcError(res, id, -32601, `不支持的 MCP 方法: ${method}`);
+        }
+        if (caller.isSystem) {
+          return mcpRpcError(
+            res,
+            id,
+            -32003,
+            '权限拦截：内功台系统发现令牌（ee_jwt sub=system）仅允许 initialize 与 tools/list 工具目录同步，禁止执行数据面工具调用',
+          );
         }
 
         const toolName = String(params.name || '').trim();
@@ -447,19 +635,110 @@ export function createOpenApiPlugin({ pool }) {
             structured = { datasources: dsRows.rows, tables: tblRows.rows };
             summaryText = `已授权 ${dsRows.rows.length} 个数据源、${tblRows.rows.length} 张可见表：\n` +
               tblRows.rows.map((t) => `- ${t.schema_name}.${t.table_name}（${t.display_name || '未命名'}，${t.row_count ?? 0} 行）`).join('\n');
+          } else if (toolName === 'list_metrics') {
+            const dsId = args.datasource_id ? await resolveScopedDs(args.datasource_id) : null;
+            const dsFilter = dsId ? [dsId] : boundDs;
+            const [metricRows, exampleRows, glossaryRows, settingsRows] = await Promise.all([
+              pool.query(
+                `SELECT id, datasource_id, name, aliases_json, category, sql_formula, description, related_tables_json, is_verified
+                 FROM public.ng_metrics
+                 WHERE project_id=$1 AND is_active=TRUE
+                   AND (cardinality($2::text[]) = 0 OR datasource_id IS NULL OR datasource_id = ANY($2::text[]))
+                 ORDER BY is_verified DESC, created_at ASC LIMIT 50`,
+                [p.projectId, dsFilter],
+              ),
+              pool.query(
+                `SELECT id, datasource_id, question, sql_query, explanation, tags_json
+                 FROM public.ng_sql_examples
+                 WHERE project_id=$1 AND is_active=TRUE
+                   AND (cardinality($2::text[]) = 0 OR datasource_id IS NULL OR datasource_id = ANY($2::text[]))
+                 ORDER BY created_at ASC LIMIT 24`,
+                [p.projectId, dsFilter],
+              ),
+              pool.query(
+                `SELECT id, term, synonyms_json, definition, filter_sql
+                 FROM public.ng_glossary
+                 WHERE project_id=$1 AND is_active=TRUE
+                 ORDER BY created_at ASC LIMIT 50`,
+                [p.projectId],
+              ),
+              pool.query(
+                `SELECT preset_questions_json FROM public.ng_agent_settings WHERE project_id=$1 LIMIT 1`,
+                [p.projectId],
+              ),
+            ]);
+            const presetQuestions = Array.isArray(settingsRows.rows[0]?.preset_questions_json)
+              ? settingsRows.rows[0].preset_questions_json
+              : [];
+            structured = {
+              publish_group: group.name,
+              metrics: metricRows.rows,
+              examples: exampleRows.rows,
+              glossary: glossaryRows.rows,
+              preset_questions: presetQuestions,
+            };
+            summaryText = `已发布 ${metricRows.rows.length} 项业务指标、${exampleRows.rows.length} 条问数样例与 ${glossaryRows.rows.length} 条业务词典：` +
+              (metricRows.rows.length
+                ? '\n' + metricRows.rows.map((m) => `- ${m.name}（${m.category || '通用指标'}）：${m.description || m.sql_formula}`).join('\n')
+                : '');
+          } else if (toolName === 'list_documents') {
+            const kbId = args.kb_id ? await resolveScopedKb(args.kb_id) : null;
+            const kbRows = await pool.query(
+              `SELECT id, name, description, parse_strategy, created_at
+               FROM public.ng_knowledge_bases
+               WHERE project_id=$1 AND (cardinality($2::text[]) = 0 OR id = ANY($2::text[]))
+               ${kbId ? 'AND id = $3' : ''} ORDER BY created_at ASC`,
+              kbId ? [p.projectId, boundKbs, kbId] : [p.projectId, boundKbs],
+            );
+            const kbIds = kbRows.rows.map((k) => k.id);
+            const docRows = kbIds.length
+              ? await pool.query(
+                  `SELECT id, kb_id, filename, mime_type, file_size, page_count, status, tree_index_json, created_at, updated_at
+                   FROM public.ng_documents
+                   WHERE project_id=$1 AND kb_id = ANY($2::text[])
+                   ORDER BY created_at DESC LIMIT 80`,
+                  [p.projectId, kbIds],
+                )
+              : { rows: [] };
+            const documents = docRows.rows.map((d) => ({
+              id: d.id,
+              kb_id: d.kb_id,
+              filename: d.filename,
+              mime_type: d.mime_type,
+              file_size: Number(d.file_size || 0),
+              page_count: Number(d.page_count || 1),
+              status: d.status,
+              outline: Array.isArray(d.tree_index_json)
+                ? d.tree_index_json.slice(0, 12).map((n) => ({
+                    title: n?.title || n?.heading || '',
+                    page_no: n?.page_no ?? n?.page ?? 1,
+                  }))
+                : [],
+              created_at: d.created_at,
+              updated_at: d.updated_at,
+            }));
+            structured = {
+              publish_group: group.name,
+              knowledge_bases: kbRows.rows,
+              documents,
+            };
+            summaryText = `已授权 ${kbRows.rows.length} 个知识库、${documents.length} 份文档：` +
+              (documents.length
+                ? '\n' + documents.map((d) => `- 《${d.filename}》（${d.page_count} 页 · ${d.status}）`).join('\n')
+                : '');
           } else if (toolName === 'run_readonly_sql') {
             const dsId = await resolveScopedDs(args.datasource_id);
             if (!dsId) throw new Error('当前服务无可用数据源');
             const sql = String(args.sql || '').trim();
             const resSql = await ctx.neigongAgent.toolRunReadOnlySql({ project_id: p.projectId, datasource_id: dsId, sql });
-            structured = { datasource_id: dsId, sql, ...resSql };
+            structured = capStructuredRows({ datasource_id: dsId, sql, ...resSql }, 100);
             summaryText = `只读 SQL 执行成功，返回 ${resSql.rows.length} 行${resSql.masked_columns?.length ? `（已自动脱敏：${resSql.masked_columns.join(', ')}）` : ''}。\n${JSON.stringify(resSql.rows.slice(0, 20), null, 2)}`;
           } else if (toolName === 'ask_data') {
             const dsId = await resolveScopedDs(args.datasource_id);
             const question = String(args.question || '').trim();
             if (!question) throw new Error('question 不能为空');
             const answer = await ctx.neigongAgent.askData({ projectId: p.projectId, userId: null, sessionId: null, question, datasourceId: dsId });
-            structured = { mode: 'ask_data', datasource_id: dsId, ...answer };
+            structured = capStructuredRows({ mode: 'ask_data', datasource_id: dsId, ...answer }, 100);
             summaryText = answer.content;
           } else if (toolName === 'ask_doc') {
             const kbId = await resolveScopedKb(args.kb_id);
@@ -486,21 +765,48 @@ export function createOpenApiPlugin({ pool }) {
             const question = String(args.question || '').trim();
             if (!question) throw new Error('question 不能为空');
             const answer = await ctx.neigongAgent.askHybrid({ projectId: p.projectId, userId: null, sessionId: null, question, datasourceId: dsId, kbId });
-            structured = { mode: 'hybrid', datasource_id: dsId, kb_id: kbId, ...answer };
+            structured = capStructuredRows({ mode: 'hybrid', datasource_id: dsId, kb_id: kbId, ...answer }, 100);
             summaryText = answer.content;
           }
 
           const latencyMs = Date.now() - started;
           const promptTok = Math.ceil(JSON.stringify(args).length * 0.8);
           const compTok = Math.ceil(String(summaryText || '').length * 0.8);
-          await Promise.all([
-            pool.query(`UPDATE public.ng_publish_groups SET call_count=call_count+1, last_called_at=NOW() WHERE id=$1`, [group.id]),
+          const logTasks = [
             pool.query(
               `INSERT INTO public.ng_llm_usage(id, project_id, user_id, session_id, model_name, operation, prompt_tokens, completion_tokens, total_tokens, latency_ms, cost_usd)
-               VALUES ($1,$2,NULL,NULL,'mcp-server',$3,$4,$5,$6,$7,0)`,
-              [randomUUID(), p.projectId, `mcp:${group.id}:${toolName}`, promptTok, compTok, promptTok + compTok, latencyMs],
+               VALUES ($1,$2,$3,NULL,'mcp-server',$4,$5,$6,$7,$8,0)`,
+              [
+                randomUUID(),
+                p.projectId,
+                caller.user?.id || null,
+                `mcp:${group.id}:${toolName}`,
+                promptTok,
+                compTok,
+                promptTok + compTok,
+                latencyMs,
+              ],
             ),
-          ]);
+          ];
+          if (caller.authType === 'api_key') {
+            logTasks.push(
+              pool.query(`UPDATE public.ng_publish_groups SET call_count=call_count+1, last_called_at=NOW() WHERE id=$1`, [group.id]),
+            );
+          }
+          await Promise.all(logTasks);
+
+          if (caller.user && structured && typeof structured === 'object') {
+            structured = {
+              ...structured,
+              caller: {
+                auth_type: caller.authType,
+                user_id: caller.user.id,
+                username: caller.user.username,
+                full_name: caller.user.full_name || caller.user.username,
+                role: caller.role,
+              },
+            };
+          }
 
           return mcpRpcResult(res, id, {
             content: [{ type: 'text', text: summaryText }],
