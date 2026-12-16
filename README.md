@@ -49,47 +49,7 @@
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-  subgraph Clients["使用入口与外部客户端"]
-    UI["Monochrome WebUI<br/>(Vue 3 + ECharts)"]
-    MCPClient["外部 AI 客户端<br/>内功台 / Octop / Cursor / Claude"]
-  end
-
-  subgraph Core["NeiGong-Data Core (DeepSeek DSH Cordis Kernel)"]
-    Auth["认证与 3 角色 RBAC<br/>AES-256-GCM 凭证加密"]
-    Router["智能意图路由器<br/>(Auto 混合 / 仅问数 / 仅问文档)"]
-    MCP["Streamable HTTP MCP Server<br/>(initialize · tools/list · tools/call)"]
-
-    subgraph DataEngine["只读 NL2SQL 语义引擎"]
-      MDL["MDL 语义层<br/>表标注 · 关联 · 指标 · Vanna 样例"]
-      Guard["只读护栏 + 字段级脱敏引擎<br/>(PG / MySQL / SQLite / DuckDB)"]
-    end
-
-    subgraph DocEngine["多格式文档摄取与检索管线"]
-      Ingest["异步解析队列 + SHA-256 去重<br/>DOCX/PPTX/PDF/XLSX + 原件页图渲染"]
-      RRF["三路 RRF 混合检索<br/>BM25 词法 + Embedding 向量 + 章节树"]
-    end
-  end
-
-  subgraph Storage["存储与外部模型网关"]
-    PG[("PostgreSQL 16+<br/>20 张核心 ng_* 表")]
-    FS[("本地/卷原件与页图存储")]
-    LLM["OpenAI 兼容模型网关<br/>DeepSeek / OpenAI / Qwen / Ollama"]
-  end
-
-  UI --> Auth --> Router
-  MCPClient --> MCP --> Router
-  Router --> DataEngine
-  Router --> DocEngine
-  MDL --> Guard
-  Ingest --> RRF
-  DataEngine --> PG
-  DocEngine --> PG
-  Ingest --> FS
-  Router --> LLM
-  RRF --> LLM
-```
+![NeiGong-Data 系统架构](./docs/screenshots/architecture.jpg)
 
 ---
 
@@ -160,7 +120,9 @@ npm start
 
 在左侧进入 **「MCP 服务发布」** 创建或打开任意 MCP 服务实例，复制端点 URL 与 Bearer Token 即可零代码接入：
 
-### 1. 接入内功台 / Octop（Streamable HTTP）
+### 1. 接入内功台（DSH Neigong）—— 标准 MCP + 原生对话「智能问数台」
+
+NeiGong-Data 可完全独立部署使用；当企业同时部署了 **内功台（DSH Neigong）** 时，只需在管理后台「企业连接」中将发布组登记为标准 Streamable HTTP MCP 服务，并启用官方插件 **`@dsh-neigong/data-app`**，员工即可在内功台原生聊天页里直接获得交互图表、只读 SQL 核验、制度引用展开与右侧栏数据地图/制度速查，**零密钥落地、权限与审计全链路走内功台企业网关**：
 
 ```json
 {
@@ -172,6 +134,25 @@ npm start
   }
 }
 ```
+
+#### 内功台桌面端原生协同实景
+
+![内功台原生对话内嵌交互图表与右侧数据地图](./docs/screenshots/neigong-chat-hybrid.png)
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>只读 SQL 核验 × 制度原文溯源</strong><br />
+      <sub>对话内展开可复核只读 SQL 与制度原文条款，右侧栏同步提供制度混合检索与相关度评分。</sub><br /><br />
+      <img src="./docs/screenshots/neigong-sql-knowledge.png" alt="内功台内只读 SQL 核验与制度混合检索" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>月度趋势图 × 授权表字段与脱敏地图</strong><br />
+      <sub>对话流自动渲染月度营收趋势折线图，右侧「数据地图」查看授权表字段说明、脱敏护栏并一键发起分析。</sub><br /><br />
+      <img src="./docs/screenshots/neigong-trend-atlas.png" alt="内功台内月度营收趋势折线图与数据地图字段查看" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ### 2. 接入 Cursor / Claude Desktop
 

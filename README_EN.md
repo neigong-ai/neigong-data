@@ -31,6 +31,12 @@
 
 ---
 
+## Architecture
+
+![NeiGong-Data Architecture](./docs/screenshots/architecture.jpg)
+
+---
+
 ## Screenshots
 
 | Unified Hybrid Ask (SQL + Chart + Citations) | Visual Document Reader (TOC + Page PNG + Chunks) |
@@ -74,7 +80,7 @@ npm start
 
 ---
 
-## Connect Any MCP Client
+## Connect Any MCP Client & Native DSH Neigong Integration
 
 Create or open an MCP Service under **MCP 服务发布** (`/mcp`) and copy the endpoint & Bearer token:
 
@@ -91,6 +97,14 @@ Create or open an MCP Service under **MCP 服务发布** (`/mcp`) and copy the e
   }
 }
 ```
+
+### Native Collaboration inside DSH Neigong
+
+When connected to **DSH Neigong** as a standard Streamable HTTP MCP Enterprise Connection alongside the zero-dependency `@dsh-neigong/data-app` plugin, employees get inline interactive charts, editable read-only SQL verification, expandable policy citations, and a right-sidebar Data Atlas & Knowledge Search directly inside Neigong's native chat workspace—with zero local credentials:
+
+| Native Chat Inline Chart + Right-Sidebar Data Atlas | Read-Only SQL Verification + Policy Hybrid Search | Monthly Trend Chart + Schema & Masking Atlas |
+| :---: | :---: | :---: |
+| ![Neigong Hybrid Chat](./docs/screenshots/neigong-chat-hybrid.png) | ![Neigong SQL & Knowledge](./docs/screenshots/neigong-sql-knowledge.png) | ![Neigong Trend & Atlas](./docs/screenshots/neigong-trend-atlas.png) |
 
 ---
 
