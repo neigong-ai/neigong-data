@@ -58,10 +58,10 @@
 | 模块 | 核心能力 |
 | :--- | :--- |
 | **智能混合问答** | 默认「智能混合」Auto 路由（也支持手动锁定仅问数/仅问文档）；SSE 实时工具调用轨迹与远端 LLM `stream: true` 真逐字流式；停止生成、多轮上下文追问、SQL 报错 2 轮自修复、对话内原地改 SQL 重跑；图表支持**柱状 / 折线 / 饼图一键切换与 PNG 导出**；点踩备注直接流入项目调优飞轮 |
-| **数据源与语义治理** | 支持 **PostgreSQL / MySQL / SQLite / DuckDB** 及 **CSV / Excel 一键自动建库**；AI 可见表开关、10 行实时样本预览、**字段级 6 种脱敏规则**（明文 / 手机号 / 证件号 / 姓名 / 邮箱 / 仅聚合禁明细）；级联下拉式 MDL 表关联、业务指标在线试跑校验、Vanna SQL 样例、业务词典、口语消歧记忆、批量回归评测题集与只读 SQL 控制台 |
+| **数据源与语义治理** | 支持 **PostgreSQL / MySQL / SQLite / DuckDB** 及 **CSV / Excel 一键自动建库**；AI 可见表开关、10 行实时样本预览、**字段级 6 种脱敏规则**（明文 / 手机号 / 证件号 / 姓名 / 邮箱 / 仅聚合禁明细）与 **SQL 子查询级行级安全隔离（RLS，绑定内功台 `ee_jwt` 的 `dept`/`username`/`email`/`sub`，缺失身份属性强制 Fail-Closed）**；级联下拉式 MDL 表关联、业务指标在线试跑校验、Vanna SQL 样例、业务词典、口语消歧记忆、**带逐题耗时统计与一键控制台复现的批量回归评测题集**及只读 SQL 控制台 |
 | **生产级文档知识库** | 支持 **PDF / Word (`.docx`/`.doc`) / PPT (`.pptx`/`.ppt`) / Excel (`.xlsx`/`.xls`) / HTML / Markdown** 拖拽批量上传；后台并发异步解析队列与实时进度条；SHA-256 同库去重与原件落盘下载；Word 标题与合并单元格表格还原、Excel 跨段自动重复表头、**LibreOffice + `pdftoppm` 逐页高清原件图预览**；自动检测扫描页并开放视觉模型（VLM）与外部 OCR（MinerU / Docling）扩展点；可配置语义/父子/滑窗分段与 Overlap；**BM25 + Embedding 向量 + 章节目录三路 RRF 融合检索**与透明得分命中测试 |
-| **原生 MCP 服务发布** | 每个服务实例即独立授权的 **Streamable HTTP MCP Server**（`POST /api/mcp/v1/projects/:pid`），严格遵循数据源/知识库白名单与字段脱敏规则；动态暴露 `ask_hybrid` / `ask_data` / `list_tables` / `run_readonly_sql` / `ask_doc` / `search_documents`；内置在线 `tools/list` 探测与 `tools/call` 调试器、**内功台 / Octop / Cursor / Claude / cURL / Python MCP SDK** 一键配置复制、Token 轮换与调用审计日志 |
-| **项目设置与系统治理** | 3 角色简洁项目 RBAC（项目管理员 / 项目维护者 / 只读成员）；反馈调优飞轮（点踩一键沉淀为 SQL 样例或消歧记忆并标记闭环）；数据源密码与模型 API Key **AES-256-GCM 静态加密**；主流模型厂商预设模板与实时连通性测试；多维筛选全局会话浏览器；ECharts 每日 Token/调用趋势与按项目分布大屏 |
+| **原生 MCP 服务发布** | 每个服务实例即独立授权的 **Streamable HTTP MCP Server**（`POST /api/mcp/v1/projects/:pid`，全量声明 `readOnlyHint=true`），支持 **发布组静态令牌** 与 **内功台 RS256 JWKS `ee_jwt` 实名保权（Fail-Closed 成员核权 + SQL 级 RLS 隔离）** 双模式；动态暴露 `ask_hybrid` / `ask_data` / `list_tables` / `list_metrics` / `run_readonly_sql` / `ask_doc` / `list_documents` / `search_documents`；内置在线 `tools/list` 探测与 `tools/call` 调试器、**内功台 / Octop / Cursor / Claude / cURL / Python MCP SDK** 一键配置复制、Token 轮换与调用审计日志 |
+| **项目设置与系统治理** | 3 角色简洁项目 RBAC（项目管理员 / 项目维护者 / 只读成员）；**反馈调优飞轮**（支持人工纠偏 SQL 后沉淀为 Vanna 样例库、原子沉淀消歧记忆并自动闭环）；数据源密码与模型 API Key **AES-256-GCM 静态加密**；主流模型厂商预设模板与实时连通性测试；多维筛选全局会话浏览器；ECharts 每日 Token/调用趋势与按项目分布大屏 |
 
 ---
 

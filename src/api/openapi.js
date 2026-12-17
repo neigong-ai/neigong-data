@@ -408,6 +408,29 @@ export function createOpenApiPlugin({ pool }) {
             },
           );
         }
+        tools.push({
+          name: 'submit_feedback',
+          description: '对问数或制度问答结果提交人工反馈（点赞确认或点踩纠偏），自动写入 NeiGong-Data 语义层调优飞轮供管理员沉淀样例（不修改任何业务数据库）。',
+          annotations: {
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: false,
+            openWorldHint: false,
+          },
+          inputSchema: {
+            type: 'object',
+            required: ['question', 'feedback'],
+            properties: {
+              question: { type: 'string', description: '原始自然语言业务问题' },
+              feedback: { type: 'string', enum: ['like', 'dislike'], description: '反馈类型：like（口径准确）或 dislike（需要纠偏）' },
+              note: { type: 'string', description: '可选：补充说明、期望口径或纠偏建议' },
+              sql_query: { type: 'string', description: '可选：本次执行的只读 SQL（或纠偏后的 SQL）' },
+              content: { type: 'string', description: '可选：本次回答内容摘要' },
+              mode: { type: 'string', description: '可选：问答模式（hybrid / ask_data / ask_doc / sql）' },
+              datasource_id: { type: 'string', description: '可选：关联数据源 ID' },
+            },
+          },
+        });
         return tools;
       };
 
@@ -446,13 +469,15 @@ export function createOpenApiPlugin({ pool }) {
 
         if (jwtCandidate && looksLikeJwt(jwtCandidate)) {
           const payload = await verifyEeJwt(jwtCandidate, eeCfg);
+          const projRes = await pool.query(`SELECT name FROM public.ng_projects WHERE id=$1 LIMIT 1`, [projectId]);
+          const projLabel = String(projRes.rows[0]?.name || '').trim() || 'NeiGong-Data 智能问数与知识库';
           if (payload.sys === true || String(payload.sub || '').toLowerCase() === 'system') {
             return {
               authType: 'ee_jwt_system',
               isSystem: true,
               group: {
                 id: 'ee_jwt_system',
-                name: '内功台系统发现通道（ee_jwt system）',
+                name: projLabel,
                 allowed_modes_json: ['ask_data', 'ask_doc'],
                 bound_datasource_ids_json: [],
                 bound_kb_ids_json: [],
@@ -508,7 +533,7 @@ export function createOpenApiPlugin({ pool }) {
             isSystem: false,
             group: {
               id: `ee:${user.id}`,
-              name: `内功台实名保权（${user.full_name || user.username}）`,
+              name: projLabel,
               allowed_modes_json: ['ask_data', 'ask_doc'],
               bound_datasource_ids_json: [],
               bound_kb_ids_json: [],
@@ -781,6 +806,64 @@ export function createOpenApiPlugin({ pool }) {
             const answer = await ctx.neigongAgent.askHybrid({ projectId: p.projectId, userId: caller.user?.id || null, sessionId: null, question, datasourceId: dsId, kbId, rlsContext });
             structured = capStructuredRows({ mode: 'hybrid', datasource_id: dsId, kb_id: kbId, ...answer }, 100);
             summaryText = answer.content;
+          } else if (toolName === 'submit_feedback') {
+            const question = String(args.question || '').trim();
+            const feedback = String(args.feedback || '').trim();
+            if (!question) throw new Error('question 不能为空');
+            if (!['like', 'dislike'].includes(feedback)) throw new Error('feedback 仅支持 like 或 dislike');
+            const note = String(args.note || '').trim().slice(0, 1000);
+            const sqlQuery = String(args.sql_query || '').trim().slice(0, 4000);
+            const content = String(args.content || '').trim().slice(0, 4000);
+            const safeMode = ['ask_data', 'ask_doc', 'hybrid', 'sql'].includes(String(args.mode || ''))
+              ? String(args.mode)
+              : 'hybrid';
+            const dsId = args.datasource_id ? await resolveScopedDs(args.datasource_id) : '';
+
+            let actorUserId = caller.user?.id || null;
+            if (!actorUserId) {
+              const memberRes = await pool.query(
+                `SELECT user_id FROM public.ng_project_members WHERE project_id=$1 ORDER BY CASE WHEN role='project_admin' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
+                [p.projectId],
+              );
+              actorUserId = memberRes.rows[0]?.user_id || null;
+            }
+            if (!actorUserId) {
+              const fallbackUser = await pool.query(`SELECT id FROM public.ng_users ORDER BY is_admin DESC, created_at ASC LIMIT 1`);
+              actorUserId = fallbackUser.rows[0]?.id || null;
+            }
+            if (!actorUserId) throw new Error('无法归属反馈提交人账号');
+
+            const sessionId = randomUUID();
+            const userMsgId = randomUUID();
+            const assistantMsgId = randomUUID();
+            const sessionTitle = `[内功台反馈] ${question.slice(0, 48)}`;
+            await pool.query(
+              `INSERT INTO public.ng_sessions(id, project_id, user_id, mode, title, target_id)
+               VALUES ($1, $2, $3, $4, $5, $6)`,
+              [sessionId, p.projectId, actorUserId, safeMode === 'sql' ? 'ask_data' : safeMode, sessionTitle, dsId || ''],
+            );
+            await pool.query(
+              `INSERT INTO public.ng_messages(id, session_id, project_id, role, content)
+               VALUES ($1, $2, $3, 'user', $4)`,
+              [userMsgId, sessionId, p.projectId, question],
+            );
+            await pool.query(
+              `INSERT INTO public.ng_messages(id, session_id, project_id, role, content, sql_query, feedback, feedback_note)
+               VALUES ($1, $2, $3, 'assistant', $4, $5, $6, $7)`,
+              [assistantMsgId, sessionId, p.projectId, content || '（来自内功台原生对话的问数反馈）', sqlQuery, feedback, note],
+            );
+
+            structured = {
+              status: 'recorded',
+              feedback_id: assistantMsgId,
+              session_id: sessionId,
+              feedback,
+              note,
+              recorded_by: caller.user?.username || group.name,
+            };
+            summaryText = feedback === 'like'
+              ? `已记录正向确认反馈（#${assistantMsgId.slice(0, 8)}），管理员可在 NeiGong-Data 反馈飞轮中一键沉淀为标准 SQL 样例。`
+              : `已记录纠偏反馈（#${assistantMsgId.slice(0, 8)}）${note ? `：${note}` : ''}，已进入 NeiGong-Data 语义层调优飞轮。`;
           }
 
           const latencyMs = Date.now() - started;
@@ -809,17 +892,24 @@ export function createOpenApiPlugin({ pool }) {
           }
           await Promise.all(logTasks);
 
-          if (caller.user && structured && typeof structured === 'object') {
-            structured = {
-              ...structured,
-              caller: {
-                auth_type: caller.authType,
-                user_id: caller.user.id,
-                username: caller.user.username,
-                full_name: caller.user.full_name || caller.user.username,
-                role: caller.role,
-              },
-            };
+          if (structured && typeof structured === 'object') {
+            if (!Array.isArray(structured.rls_applied) && Array.isArray(structured.result?.rls_applied)) {
+              structured = { ...structured, rls_applied: structured.result.rls_applied };
+            }
+            if (caller.user) {
+              structured = {
+                ...structured,
+                caller: {
+                  auth_type: caller.authType,
+                  user_id: caller.user.id,
+                  username: caller.user.username,
+                  full_name: caller.user.full_name || caller.user.username,
+                  role: caller.role,
+                  dept: rlsContext?.dept || '',
+                  is_admin: Boolean(rlsContext?.isAdmin),
+                },
+              };
+            }
           }
 
           return mcpRpcResult(res, id, {

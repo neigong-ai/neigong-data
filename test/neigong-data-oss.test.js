@@ -446,13 +446,19 @@ test('NeiGong-Data Clean-Room Open-Source Platform: 20-Table Schema + DSH Tools 
 
     const mcpToolsFull = await mcpCall('ngk_demo_neigong_oss_2026', 'tools/list');
     const toolNames = mcpToolsFull.result.tools.map((t) => t.name);
-    for (const expected of ['ask_hybrid', 'ask_data', 'list_tables', 'list_metrics', 'run_readonly_sql', 'ask_doc', 'list_documents', 'search_documents']) {
+    const readOnlyNames = ['ask_hybrid', 'ask_data', 'list_tables', 'list_metrics', 'run_readonly_sql', 'ask_doc', 'list_documents', 'search_documents'];
+    for (const expected of [...readOnlyNames, 'submit_feedback']) {
       assert.ok(toolNames.includes(expected), `Missing MCP tool: ${expected}`);
     }
     assert.ok(
-      mcpToolsFull.result.tools.every((t) => t.annotations?.readOnlyHint === true),
-      'All NeiGong-Data MCP tools should advertise readOnlyHint=true',
+      mcpToolsFull.result.tools
+        .filter((t) => readOnlyNames.includes(t.name))
+        .every((t) => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false),
+      'All NeiGong-Data query/discovery MCP tools should advertise readOnlyHint=true',
     );
+    const fbTool = mcpToolsFull.result.tools.find((t) => t.name === 'submit_feedback');
+    assert.equal(fbTool?.annotations?.readOnlyHint, false);
+    assert.equal(fbTool?.annotations?.destructiveHint, false);
 
     const mcpToolsScoped = await mcpCall(scopedGroup.api_key, 'tools/list');
     assert.ok(!mcpToolsScoped.result.tools.some((t) => t.name === 'ask_doc'));
@@ -482,6 +488,27 @@ test('NeiGong-Data Clean-Room Open-Source Platform: 20-Table Schema + DSH Tools 
     assert.equal(mcpHybrid.result.isError, false);
     assert.ok(mcpHybrid.result.structuredContent.sql_query.length > 0);
     assert.ok(mcpHybrid.result.structuredContent.citations.length >= 1);
+
+    // MCP submit_feedback flows straight into feedback-to-semantics flywheel
+    const mcpFb = await mcpCall('ngk_demo_neigong_oss_2026', 'tools/call', {
+      name: 'submit_feedback',
+      arguments: {
+        question: '华东大区已确认营收排名如何？',
+        feedback: 'dislike',
+        note: '请按季度口径汇总并剔除退单',
+        sql_query: mcpHybrid.result.structuredContent.sql_query,
+        mode: 'hybrid',
+      },
+    });
+    assert.equal(mcpFb.result.isError, false);
+    assert.equal(mcpFb.result.structuredContent.status, 'recorded');
+    assert.ok(mcpFb.result.structuredContent.feedback_id);
+    const fbListRes = await (await fetch(`${origin}/api/projects/${pid}/feedbacks`, { headers: adminHeaders })).json();
+    assert.equal(fbListRes.success, true);
+    assert.ok(
+      fbListRes.data.some((f) => f.id === mcpFb.result.structuredContent.feedback_id && f.clean_note.includes('请按季度口径汇总')),
+      'MCP submit_feedback record should appear in feedback flywheel',
+    );
 
     // 9c. AES-256-GCM Secret Encryption at Rest + Column-Level Data Masking Guard
     const encModel = await (await fetch(`${origin}/api/admin/models`, {
@@ -573,7 +600,7 @@ test('NeiGong-Data Clean-Room Open-Source Platform: 20-Table Schema + DSH Tools 
       assert.equal(sysInit.status, 200);
       assert.ok(String(sysInit.json.result.instructions || '').includes('NeiGong-Data'));
       const sysList = await mcpJwt(sysJwt, 'tools/list');
-      assert.equal(sysList.json.result.tools.length, 8);
+      assert.equal(sysList.json.result.tools.length, 9);
       const sysBlocked = await mcpJwt(sysJwt, 'tools/call', { name: 'list_tables', arguments: {} });
       assert.equal(sysBlocked.json.error.code, -32003);
 
@@ -616,6 +643,17 @@ test('NeiGong-Data Clean-Room Open-Source Platform: 20-Table Schema + DSH Tools 
       assert.equal(viewerEastRes.json.result.structuredContent.rows.length, 1);
       assert.equal(viewerEastRes.json.result.structuredContent.rows[0].region, '华东');
       assert.equal(viewerEastRes.json.result.structuredContent.rls_applied[0].value, '华东');
+      assert.equal(viewerEastRes.json.result.structuredContent.caller.dept, '华东');
+      assert.equal(viewerEastRes.json.result.structuredContent.caller.is_admin, false);
+
+      // ask_data also promotes rls_applied to top-level structuredContent
+      const viewerAskRes = await mcpJwt(viewerEastJwt, 'tools/call', {
+        name: 'ask_data',
+        arguments: { question: '各大区已确认营收和毛利排名是多少？' },
+      });
+      assert.equal(viewerAskRes.status, 200);
+      assert.equal(viewerAskRes.json.result.isError, false);
+      assert.equal(viewerAskRes.json.result.structuredContent.rls_applied?.[0]?.value, '华东');
 
       // Non-admin viewer WITHOUT dept claim is blocked Fail-Closed (-32003)
       const viewerNoDeptJwt = makeDataJwt({ sub: 'u_viewer', preferred_username: 'viewer' });
